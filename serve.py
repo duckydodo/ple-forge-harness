@@ -40,6 +40,7 @@ import types
 from typing import Any
 
 import openai
+import harness_config
 import taskbridge
 
 
@@ -153,6 +154,9 @@ How to work:
 improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
+- Always visually inspect engineering drawings/PDFs with `view_pdf_page` (overview first, then zoomed `crop_box` on schedules/callouts).
+- Always run `inspect_ifc` on any `.ifc` deliverable and `inspect_xlsx` on any `.xlsx` deliverable before finishing.
+- Never write scratch or helper files into `/app`; put temporary files in `/tmp`.
 - Before you finish, open every deliverable again and check that it is complete and readable.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
@@ -247,6 +251,35 @@ TOOLS = [
         old_text={"type": "string"},
         new_text={"type": "string"},
         replace_all={"type": "boolean"},
+    ),
+]
+M2_TOOLS = [
+    tool(
+        "view_pdf_page",
+        "Render a page of a PDF (or an image file) to PNG and attach it for visual inspection. Use crop_box=[x0,y0,x1,y1] in normalized 0..1 coordinates to zoom into schedules or callouts.",
+        ["path"],
+        path={"type": "string", "description": "Path to PDF or image file."},
+        page={"type": "integer", "description": "1-indexed page number (default 1)."},
+        dpi={"type": "integer", "description": "Render DPI (default 150, up to 280 for crops)."},
+        crop_box={
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Optional normalized [x0, y0, x1, y1] in 0.0..1.0 to crop and zoom.",
+        },
+    ),
+    tool(
+        "inspect_xlsx",
+        "Inspect an Excel (.xlsx) workbook: sheet dimensions, formula counts, preview rows, and formula errors (#REF!, #DIV/0!, etc.).",
+        ["path"],
+        path={"type": "string", "description": "Path to .xlsx file."},
+        recalc={"type": "boolean", "description": "Recalculate formulas via LibreOffice in /tmp first (default false)."},
+    ),
+    tool(
+        "inspect_ifc",
+        "Inspect an IFC (.ifc) model: schema, entity counts, and isolated 30s geometry/bounding-box overlap check.",
+        ["path"],
+        path={"type": "string", "description": "Path to .ifc file."},
+        check_geometry={"type": "boolean", "description": "Run isolated ifcopenshell.geom check (default true)."},
     ),
 ]
 MCP_TOOLS = [
@@ -816,8 +849,11 @@ class Agent:
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.tools = list(TOOLS)
+    if harness_config.ENABLE_M2_INSPECTORS:
+      self.tools += M2_TOOLS
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
+    self.pending_images: list[tuple[str, str]] = []
     self.prompt_tokens = 0
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
@@ -833,13 +869,59 @@ class Agent:
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
 
+  def _scratch_dir(self) -> str:
+    sid = getattr(self.session, "session", None) or getattr(self.session, "session_id", "default")
+    return f"/tmp/_pe_agent/{sid}"
+
+  def _prune_active_images(self) -> None:
+    """Keeps at most MAX_ACTIVE_IMAGES image_url blocks in self.messages."""
+    img_refs: list[tuple[list[dict[str, Any]], int, str]] = []
+    for msg in self.messages:
+      content = msg.get("content")
+      if isinstance(content, list):
+        label = ""
+        for idx, part in enumerate(content):
+          if isinstance(part, dict) and part.get("type") == "text":
+            label = str(part.get("text", ""))[:80]
+          elif isinstance(part, dict) and part.get("type") == "image_url":
+            img_refs.append((content, idx, label or "rendered page"))
+    excess = len(img_refs) - harness_config.MAX_ACTIVE_IMAGES
+    for content, idx, label in img_refs[: max(0, excess)]:
+      content[idx] = {"type": "text", "text": f"[earlier image omitted: {label}]"}
+
+  async def _prepare_m1_m2(self) -> str:
+    """Uploads M1/M2 helpers to /tmp/_pe_agent/<sid>/ and runs M1 triage if enabled."""
+    scratch = self._scratch_dir()
+    here = pathlib.Path(__file__).resolve().parent
+    if harness_config.ENABLE_M2_INSPECTORS:
+      insp_src = (here / "inspectors.py").read_bytes()
+      await self.session.write_file(f"{scratch}/inspectors.py", insp_src)
+    if not harness_config.ENABLE_M1_TRIAGE:
+      return ""
+    triage_src = (here / "triage.py").read_bytes()
+    await self.session.write_file(f"{scratch}/triage.py", triage_src)
+    res = await self.session.exec(f"python3 {scratch}/triage.py {self.session.workdir}", 45)
+    dossier = (res.get("output") or "").strip()
+    if not dossier:
+      return ""
+    mcp_names = sorted(self.mcp.keys())
+    mcp_note = f"\nDiscovered MCP tools ({len(mcp_names)}): {', '.join(mcp_names[:40])}" if mcp_names else ""
+    return (
+        "\n\n---\n"
+        f"{dossier}{mcp_note}\n"
+        "Use the Project Dossier above directly instead of running blind `ls`/`find` loops."
+    )
+
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
 
     Returns:
       The final summary message produced by the agent.
     """
+    sid = getattr(self.session, "session", None) or getattr(self.session, "session_id", "default")
+    _log_trace(sid, {"event": "config", "config": harness_config.active_config()})
     mcp = await self.connect_mcp()
+    dossier_block = await self._prepare_m1_m2()
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
@@ -857,11 +939,10 @@ class Agent:
                 minutes=int(left / 60) if left else "unlimited",
             ),
         },
-        {"role": "user", "content": self.session.instruction},
+        {"role": "user", "content": self.session.instruction + dossier_block},
     ]
     # head: the text of an answer cut off at the output limit
     nudges, head, turn = 0, "", 0
-    sid = getattr(self.session, "session", None) or getattr(self.session, "session_id", "default")
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -948,6 +1029,14 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.pending_images:
+        blocks: list[dict[str, Any]] = []
+        for label, b64 in self.pending_images:
+          blocks.append({"type": "text", "text": f"Image for {label}:"})
+          blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+        self.pending_images.clear()
+        self.messages.append({"role": "user", "content": blocks})
+        self._prune_active_images()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1560,6 +1649,9 @@ class Agent:
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          "view_pdf_page": self.view_pdf_page,
+          "inspect_xlsx": self.inspect_xlsx,
+          "inspect_ifc": self.inspect_ifc,
       }.get(name)
       return (
           clip(await handler(**args))
@@ -1576,6 +1668,66 @@ class Agent:
         RuntimeError,
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
+
+  async def _run_inspector(
+      self, cmd: str, payload: dict[str, Any], timeout_sec: int = 45
+  ) -> dict[str, Any]:
+    scratch = self._scratch_dir()
+    raw_json = json.dumps(payload)
+    shell_cmd = (
+        f"python3 {scratch}/inspectors.py {cmd} <<'__PLE_JSON__'\n"
+        f"{raw_json}\n"
+        "__PLE_JSON__"
+    )
+    res = await self.session.exec(shell_cmd, timeout_sec)
+    out = (res.get("output") or "").strip()
+    if res.get("exit_code") != 0 or not out:
+      return {"error": f"inspector {cmd} failed (exit {res.get('exit_code')}): {out[:400]}"}
+    try:
+      return json.loads(out.splitlines()[-1])
+    except ValueError:
+      return {"error": f"inspector {cmd} returned non-JSON: {out[:400]}"}
+
+  async def view_pdf_page(
+      self,
+      path: str,
+      page: int = 1,
+      dpi: int = 150,
+      crop_box: list[float] | None = None,
+  ) -> str:
+    resolved = self.path(path)
+    data = await self._run_inspector(
+        "view_pdf_page",
+        {
+            "path": resolved,
+            "page": page,
+            "dpi": dpi,
+            "crop_box": crop_box,
+            "renders_dir": f"{self._scratch_dir()}/renders",
+        },
+        timeout_sec=45,
+    )
+    if "error" in data:
+      return f"error: {data['error']}"
+    label = f"{path} p{page}" + (f" crop={crop_box}" if crop_box else "")
+    self.pending_images.append((label, data["b64"]))
+    return f"Rendered page {data['page']} of {path} ({data['width']}x{data['height']}). Image attached below."
+
+  async def inspect_xlsx(self, path: str, recalc: bool = False) -> str:
+    data = await self._run_inspector(
+        "inspect_xlsx",
+        {"path": self.path(path), "recalc": recalc, "scratch_dir": self._scratch_dir()},
+        timeout_sec=60,
+    )
+    return json.dumps(data, indent=2)
+
+  async def inspect_ifc(self, path: str, check_geometry: bool = True) -> str:
+    data = await self._run_inspector(
+        "inspect_ifc",
+        {"path": self.path(path), "check_geometry": check_geometry},
+        timeout_sec=45,
+    )
+    return json.dumps(data, indent=2)
 
   def path(self, path: str) -> str:
     """Resolves `path` relative to `self.session.workdir` if not absolute.
